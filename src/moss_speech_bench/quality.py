@@ -5,8 +5,12 @@ import importlib.metadata
 import math
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 
+from .judge import BatchRequestWindow, judge_batch_options, judge_batch_size, judge_max_tokens
 from .reporting import _format_value, _load_manifest, collect_cell, dataset_columns
 from .storage import digest, file_hash, read_json, read_jsonl, source_identity, write_json
 
@@ -76,6 +80,18 @@ class LocalScorers:
             sample, answer, self.config, self.config["_judge_cache"], self.config.get("_deadline")
         )
 
+    def judge_batch(self, items, window, cell):
+        from .judge import judge_batch
+
+        return judge_batch(
+            items,
+            self.config,
+            self.config["_judge_cache"],
+            self.config["_deadline"],
+            window=window,
+            scope=cell,
+        )
+
     def sim(self, reference, audio):
         # Upstream reports cosine * 100; expose cosine in [-1, 1].
         return self.model("sim").score_batch([str(reference)], [str(audio)])[0] / 100
@@ -119,9 +135,23 @@ def configuration(path):
         from urllib.parse import urlsplit
 
         spec = config["judge"]
-        allowed = {"base_url", "model", "revision", "api_key_env", "timeout", "thinking"}
+        allowed = {
+            "base_url",
+            "model",
+            "revision",
+            "api_key_env",
+            "timeout",
+            "thinking",
+            "max_tokens",
+            "batch_size",
+            "batch_concurrency",
+            "batch_max_tokens",
+        }
         if not isinstance(spec, dict) or set(spec) - allowed:
-            raise ValueError("Judge accepts only endpoint/model/revision/key environment/timeout")
+            raise ValueError("Unsupported Judge configuration fields")
+        judge_batch_size(spec)
+        judge_batch_options(spec)
+        judge_max_tokens(spec)
         if "thinking" in spec and spec["thinking"] not in (
             {"type": "disabled"},
             {"type": "enabled"},
@@ -176,7 +206,7 @@ def _measure(function):
         return {"status": "failed", "error": type(exc).__name__ + ": " + str(exc)}
 
 
-def evaluate(sample, row, audio, backend, config):
+def evaluate(sample, row, audio, backend, config, *, defer_judge=None):
     metrics = ["accuracy", "utmos"] if sample["task"].endswith("s") else ["accuracy"]
     if not row or not row["is_success"]:
         status = "generation_failed" if row else "not_attempted"
@@ -191,6 +221,9 @@ def evaluate(sample, row, audio, backend, config):
         if transcript and transcript["status"] != "scored":
             raise Unavailable("QA transcript unavailable: " + str(transcript))
         answer = transcript["value"] if transcript else row["text"]
+        if defer_judge is not None:
+            defer_judge.append((sample, answer))
+            return None
         return backend.judge(sample, answer)
 
     result = dict(accuracy=_measure(accuracy))
@@ -198,6 +231,107 @@ def evaluate(sample, row, audio, backend, config):
         result["utmos"] = _measure(lambda: backend.utmos(audio))
         result["transcript"] = transcript
     return result
+
+
+@dataclass
+class ScoreGroup:
+    files: list[Path]
+    records: list[dict]
+    deferred: list | None = None
+    cached: bool = False
+
+
+def _prepare_group(inputs, by_id, output, cache, backend, config, batch):
+    files = [cache / (digest(sample["id"]) + ".json") for sample in inputs]
+    if all(file.exists() for file in files):
+        records = []
+        for file in files:
+            record = read_json(file)
+            checksum = record.pop("_hash", None)
+            if checksum != digest(record):
+                raise ValueError("Quality cache hash mismatch")
+            records.append(record)
+        return ScoreGroup(files, records, cached=True)
+
+    records = []
+    deferred = [] if batch else None
+    for sample in inputs:
+        row = by_id.get(sample["id"])
+        audio = output / row["wav_path"] if row and row.get("wav_path") else None
+        deadline = config["_deadline"]
+        if deadline is not None and time.monotonic() >= deadline and row and row["is_success"]:
+            metrics = {
+                k: dict(status="budget_exhausted")
+                for k in evaluate(sample, None, None, backend, config)
+            }
+        else:
+            metrics = evaluate(sample, row, audio, backend, config, defer_judge=deferred)
+        records.append(
+            dict(
+                sample_id=sample["id"],
+                finish_reason=row.get("finish_reason") if row else None,
+                metrics=metrics,
+            )
+        )
+
+    return ScoreGroup(files, records, deferred)
+
+
+def _persist_group(group, judgment, cache, invocation):
+    files, records = group.files, group.records
+    if group.cached:
+        return zip(files, records, strict=True)
+    if judgment is not None:
+        verdicts = (
+            [dict(status="scored", value=value) for value in judgment["value"]]
+            if judgment["status"] == "scored"
+            else [judgment] * len(group.deferred)
+        )
+        by_sample = {r["sample_id"]: r for r in records}
+        for (sample, _), result in zip(group.deferred, verdicts, strict=True):
+            by_sample[sample["id"]]["metrics"]["accuracy"] = result
+
+    # Resume a partially completed group as a unit so its judgments share the original context.
+    if any(
+        metric["status"] != "scored" for record in records for metric in record["metrics"].values()
+    ):
+        files = [cache / "attempts" / invocation / file.name for file in files]
+    for file, record in zip(files, records, strict=True):
+        write_json(file, dict(record, _hash=digest(record)))
+    return zip(files, records, strict=True)
+
+
+def _queue_groups(inputs, size, by_id, output, cache, backend, config, pool, window, cell):
+    for start in range(0, len(inputs), size):
+        group = _prepare_group(
+            inputs[start : start + size], by_id, output, cache, backend, config, size > 1
+        )
+        future = (
+            pool.submit(
+                _measure, lambda items=group.deferred: backend.judge_batch(items, window, cell)
+            )
+            if group.deferred
+            else None
+        )
+        yield group, future
+
+
+def _finish_cell(root, queued, binding, cache, invocation):
+    records, entries = [], []
+    for group, future in queued:
+        judgment = future.result() if future else None
+        for file, record in _persist_group(group, judgment, cache, invocation):
+            records.append(record)
+            entries.append(dict(path=str(file.relative_to(root)), hash=digest(read_json(file))))
+    return dict(
+        scored=sum(
+            all(v["status"] == "scored" for k, v in r["metrics"].items() if k != "transcript")
+            for r in records
+        ),
+        binding=binding,
+        metrics=aggregate(records),
+        records=entries,
+    )
 
 
 def aggregate(records):
@@ -249,9 +383,20 @@ def score(directory, config_path=None, time_budget=None):
         raise ValueError("Time budget must be positive and finite")
     invocation = uuid.uuid4().hex
     config, contract = configuration(config_path)
-    from .judge_prompts import PROMPTS, UPSTREAM_COMMIT
+    from .judge import LLAMA_BATCH_PROTOCOL
+    from .judge_prompts import LLAMA_BATCH_PROMPT, PROMPTS, UPSTREAM_COMMIT
 
     contract["judge_templates"] = dict(commit=UPSTREAM_COMMIT, hash=digest(PROMPTS))
+    judge_spec = config.get("judge", {})
+    batch_size = judge_batch_size(judge_spec)
+    batch_concurrency, _ = judge_batch_options(judge_spec)
+    if batch_size > 1:
+        contract["judge_templates"]["llama_batch"] = dict(
+            protocol=LLAMA_BATCH_PROTOCOL,
+            hash=digest(LLAMA_BATCH_PROMPT),
+            batch_size=batch_size,
+            concurrency=batch_concurrency,
+        )
     config = dict(
         config,
         _judge_cache=str(root / "quality" / "judge"),
@@ -282,67 +427,34 @@ def score(directory, config_path=None, time_budget=None):
                 asr_items, root / "quality" / "asr", started + budget if budget else None
             )
         )
-    cells = {}
-    for cell in manifest["cells"]:
-        if cell["id"] not in selection:
-            continue
-        rows, _ = collect_cell(root, cell)
-        inputs = read_jsonl(root / "inputs" / (cell["dataset"] + ".jsonl"))
-        binding = digest(dict(rows=rows, inputs=inputs, attempts=cell["attempts"]))
-        cache = root / "quality" / digest(dict(contract=contract, binding=binding))
-        cache.mkdir(parents=True, exist_ok=True)
-        by_id = {r["sample_id"]: r for r in rows}
-        records, record_entries = [], []
-        for sample in inputs:
-            sample = dict(
-                sample,
-                source_dataset=manifest["contract"]["datasets"][cell["dataset"]].get(
-                    "source_dataset", cell["dataset"]
-                ),
+    cells, pending = {}, {}
+    window = BatchRequestWindow(batch_concurrency) if batch_size > 1 else None
+    executor = ThreadPoolExecutor(max_workers=batch_concurrency) if window else nullcontext()
+    with executor as pool:
+        for cell in manifest["cells"]:
+            if cell["id"] not in selection:
+                continue
+            rows, _ = collect_cell(root, cell)
+            inputs = read_jsonl(root / "inputs" / (cell["dataset"] + ".jsonl"))
+            binding = digest(dict(rows=rows, inputs=inputs, attempts=cell["attempts"]))
+            cache = root / "quality" / digest(dict(contract=contract, binding=binding))
+            cache.mkdir(parents=True, exist_ok=True)
+            by_id = {r["sample_id"]: r for r in rows}
+            source = manifest["contract"]["datasets"][cell["dataset"]].get(
+                "source_dataset", cell["dataset"]
             )
-            file = cache / (digest(sample["id"]) + ".json")
-            if file.exists():
-                record = read_json(file)
-                checksum = record.pop("_hash", None)
-                if checksum != digest(record):
-                    raise ValueError("Quality cache hash mismatch")
+            inputs = [dict(sample, source_dataset=source) for sample in inputs]
+            size = batch_size if source == "llama_questions" else 1
+            output = root / cell["attempts"][-1] / "outputs" if cell["attempts"] else None
+            queued = _queue_groups(
+                inputs, size, by_id, output, cache, backend, config, pool, window, cell["id"]
+            )
+            if size > 1:
+                pending[cell["id"]] = list(queued), binding, cache
             else:
-                row = by_id.get(sample["id"])
-                audio = (
-                    root / cell["attempts"][-1] / "outputs" / row["wav_path"]
-                    if row and row.get("wav_path")
-                    else None
-                )
-                exhausted = budget is not None and time.monotonic() - started >= budget
-                if exhausted and row and row["is_success"]:
-                    metrics = {
-                        k: dict(status="budget_exhausted")
-                        for k in evaluate(sample, None, None, backend, config)
-                    }
-                    file = cache / "attempts" / invocation / file.name
-                else:
-                    metrics = evaluate(sample, row, audio, backend, config)
-                record = {
-                    "sample_id": sample["id"],
-                    "finish_reason": row.get("finish_reason") if row else None,
-                    "metrics": metrics,
-                }
-                if any(v["status"] != "scored" for v in metrics.values()):
-                    file = cache / "attempts" / invocation / file.name
-                write_json(file, dict(record, _hash=digest(record)))
-            records.append(record)
-            record_entries.append(
-                dict(path=str(file.relative_to(root)), hash=digest(read_json(file)))
-            )
-        cells[cell["id"]] = dict(
-            scored=sum(
-                all(v["status"] == "scored" for k, v in r["metrics"].items() if k != "transcript")
-                for r in records
-            ),
-            binding=binding,
-            metrics=aggregate(records),
-            records=record_entries,
-        )
+                cells[cell["id"]] = _finish_cell(root, queued, binding, cache, invocation)
+        for cell, (queued, binding, cache) in pending.items():
+            cells[cell] = _finish_cell(root, queued, binding, cache, invocation)
     result = dict(
         contract=contract,
         selection=selection,
@@ -353,6 +465,10 @@ def score(directory, config_path=None, time_budget=None):
     )
     if any(m["scored"] < m["expected"] for c in cells.values() for m in c["metrics"].values()):
         result["status"] = "partial"
+    if window:
+        result["judge_batch_gateway"] = dict(
+            gateway_429=window.throttles, ending_limit=window.limit
+        )
     write_json(root / "quality.json", result)
     return result
 

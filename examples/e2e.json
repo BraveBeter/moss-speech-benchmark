@@ -12,25 +12,25 @@
   "sampling": {
     "seed": 42,
     "temperature": 0,
-    "max_tokens": 512
+    "max_tokens": 4096
   },
   "datasets": [
     {
       "id": "llama_questions",
-      "source": "../../assets/openaudio/llama_questions.csv",
-      "audio_root": "../../assets/openaudio/llama_questions/audios",
+      "source": "assets/llama_questions.csv",
+      "audio_root": "assets/llama_questions/audios",
       "revision": "REPLACE_WITH_DATASET_COMMIT"
     },
     {
       "id": "trivia_qa",
-      "source": "../../assets/openaudio/trivia_qa.csv",
-      "audio_root": "../../assets/openaudio/trivia_qa/audios",
+      "source": "assets/trivia_qa.csv",
+      "audio_root": "assets/trivia_qa/audios",
       "revision": "REPLACE_WITH_DATASET_COMMIT"
     },
     {
       "id": "web_questions",
-      "source": "../../assets/openaudio/web_questions.csv",
-      "audio_root": "../../assets/openaudio/web_questions/audios",
+      "source": "assets/web_questions.csv",
+      "audio_root": "assets/web_questions/audios",
       "revision": "REPLACE_WITH_DATASET_COMMIT"
     }
   ]

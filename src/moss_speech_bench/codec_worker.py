@@ -8,11 +8,27 @@ import random
 import sys
 import time
 from contextlib import ExitStack
+from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 
 from moss_speech_bench.codec import file_hash, summarize_quality
 from moss_speech_bench.storage import digest, read_json, source_identity, write_json
+
+
+def load_adapter(config):
+    checkout = Path(config["model_root"]).resolve()
+    sys.path.insert(0, str(checkout))
+    target = config.get("adapter_class")
+    if target is None:
+        from sglang_omni.models.moss_speech.components.codec_adapter import MossSpeechCodecAdapter
+
+        return MossSpeechCodecAdapter
+    module_name, class_name = target.split(":")
+    adapter = getattr(import_module(module_name), class_name)
+    if not Path(inspect.getfile(adapter)).resolve().is_relative_to(checkout):
+        raise ValueError("Codec adapter_class must come from the pinned model checkout")
+    return adapter
 
 
 def infer(config, root):
@@ -57,15 +73,9 @@ def infer(config, root):
             report["loaded_sources"]["hf_codec"] = dict(path=str(actual), sha256=file_hash(actual))
             assert all(parameter.dtype == torch.float32 for parameter in codec.parameters())
         else:
-            sys.path.insert(0, config["model_root"])
-            from sglang_omni.models.moss_speech.components.codec_adapter import (
-                MossSpeechCodecAdapter,
-            )
-
+            adapter = load_adapter(config)
             codec = contexts.enter_context(
-                MossSpeechCodecAdapter(
-                    config["codec_path"], device="cuda:0", **config.get("adapter_options", {})
-                )
+                adapter(config["codec_path"], device="cuda:0", **config.get("adapter_options", {}))
             )
             assert codec.decoder is not None
             report["loaded_sources"]["sg_codec"] = dict(

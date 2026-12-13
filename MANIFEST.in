@@ -1,3 +1,4 @@
 include LICENSE ORIGIN.md origin.json SUMMARY_TEMPLATE.md JUDGE_PROTOCOL.md JUDGE_UPSTREAM_LICENSE.txt CODEC_ONLY.md
-recursive-include examples *.json
+include examples/e2e.json examples/scoring.json examples/deployment.example.json
+include examples/codec.json examples/codec-scoring.json
 recursive-include tests *.py

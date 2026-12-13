@@ -12,18 +12,19 @@
 
 音频路径相对 corpus 所在目录。配置记录 corpus revision 和整个 JSONL 的 SHA256，同时冻结 Codec 权重、配置和代码资产。启动前验证 3108 条唯一 ID、语言数量及所有 target/prompt hash；不接受子集或缺样本。样本数和 hash 用于检查本地冻结输入，官方版本来源由配置 revision 和准备记录说明，不能仅凭数量宣称复现论文。
 
-`hf-native` 需要原始 Codec 及其 CosyVoice/Matcha 依赖。`sg-native` 需要 `model_root`、完整 `model_sha` 和干净 checkout；直接调用其 `MossSpeechCodecAdapter`。可用 `adapter_options` 传递该实现的构造参数，device 和资产路径由客户端控制。客户端不再注入 BF16 scope、Graph 或分支专属资格检查；行为属于被测实现，配置随运行冻结。
+`hf-native` 需要原始 MOSS-Speech Codec 及其 CosyVoice/Matcha 依赖。`sg-native` 需要 `model_root`、完整 `model_sha` 和干净 checkout。可用 `adapter_class` 指定 checkout 中的兼容类，格式为 `module:Class`，省略时使用原有的 SGLang-Omni `MossSpeechCodecAdapter`。适配器作为上下文管理器使用，并提供 `decoder`、`encode`、`encode_voice_ref` 和 `decode`。用 `adapter_options` 传递适配器的构造参数，设备和资产路径由客户端提供。
 
-配置中的 python、资产和源码路径相对配置所在目录。`physical_gpu` 显式选择，生成/评分分阶段运行；客户端不选择空闲卡。
+配置中的 Python、资产和源码路径相对配置所在目录。`physical_gpu` 显式选择，生成和评分分阶段运行。将模板复制为 `codec.local.json` 和 `codec-scoring.local.json` 后填写。
 
 ## 执行
 
 ```bash
+codec_dir="$(mktemp -d)/codec"
 moss-speech-bench codec run \
-  --config examples/codec.json --output-dir ../benchmark-results/codec-hf
+  --config codec.local.json --output-dir "$codec_dir"
 moss-speech-bench codec score \
-  --score-config examples/codec-scoring.json --output-dir ../benchmark-results/codec-hf
-moss-speech-bench codec report --output-dir ../benchmark-results/codec-hf
+  --score-config codec-scoring.local.json --output-dir "$codec_dir"
+moss-speech-bench codec report --output-dir "$codec_dir"
 ```
 
 每个后端或配置使用新目录。worker 保存 Encoder codes、FLOAT WAV、实际样本数和耗时。完整生成要求有效有限 PCM 且每个 code 对应 1920 个采样点。单样本失败保留记录并继续，其余样本也不会代替它补齐分母。Codec 不支持隐式 resume；已有评分不自动覆盖。
@@ -39,12 +40,12 @@ moss-speech-bench codec report --output-dir ../benchmark-results/codec-hf
 比较配置只包含运行名称和路径，路径相对该配置所在目录：
 
 ```json
-{"runs":{"HF":"../benchmark-results/codec-hf","SG":"../benchmark-results/codec-sg"}}
+{"runs":{"HF":"runs/codec-hf","SG":"runs/codec-sg"}}
 ```
 
 ```bash
 moss-speech-bench codec report \
-  --config comparison.json --output-dir ../benchmark-results/codec-comparison
+  --config comparison.local.json --output-dir runs/codec-comparison
 ```
 
 要求相同 corpus、资产、seed、解码模式和评分器契约。报告各次实际身份、绝对分数与分母；Encoder codes 是否一致作为诊断记录，不作为内部精度准入证书。离线重建质量不能代表流式性能或端到端回答质量。

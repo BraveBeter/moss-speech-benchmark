@@ -43,6 +43,7 @@ def load_config(path):
         "corpus_revision",
         "corpus_sha256",
         "assets",
+        "adapter_class",
         "adapter_options",
     }
     if set(config) - allowed:
@@ -73,10 +74,16 @@ def load_config(path):
     if not isinstance(options, dict) or {"device", "codec_path"} & options.keys():
         raise ValueError("Adapter options cannot override device or Codec assets")
     if config["backend"] == "hf-native":
-        if options or not Path(config["hf_source_root"]).is_dir():
+        if options or "adapter_class" in config or not Path(config["hf_source_root"]).is_dir():
             raise ValueError("HF requires its native dependency source and no adapter options")
         identity = dict(kind="hf-native", revision=config["codec_revision"])
     else:
+        if "adapter_class" in config:
+            adapter = config["adapter_class"]
+            if not isinstance(adapter, str) or not re.fullmatch(
+                r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*:[A-Za-z_]\w*", adapter
+            ):
+                raise ValueError("Codec adapter_class must be an import path in module:Class form")
         identity = git_identity(config["model_root"])
         if identity["commit"] != config.get("model_sha") or identity["dirty"]:
             raise ValueError("Codec model checkout differs from the pinned clean SHA")

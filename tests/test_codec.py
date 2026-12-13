@@ -95,6 +95,24 @@ def test_codec_rejects_changed_manifest_audio_and_dirty_source(tmp_path, monkeyp
         codec.load_config(path)
 
 
+def test_codec_adapter_can_be_loaded_from_a_pinned_checkout(tmp_path, monkeypatch):
+    from moss_speech_bench.codec_worker import load_adapter
+
+    path = configuration(tmp_path)
+    monkeypatch.setattr(codec, "git_identity", lambda _: dict(commit="a" * 40, dirty=False))
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    spec = read_json(path) | dict(backend="sg-native", model_root=".", model_sha="a" * 40)
+    write_json(path, spec | dict(adapter_class="invalid"))
+    with pytest.raises(ValueError, match="module:Class"):
+        codec.load_config(path)
+    (tmp_path / "example_benchmark_adapter.py").write_text("class Codec:\n    pass\n")
+    write_json(path, spec | dict(adapter_class="example_benchmark_adapter:Codec"))
+    config, _, _ = codec.load_config(path)
+    assert load_adapter(config).__name__ == "Codec"
+    with pytest.raises(ValueError, match="pinned model checkout"):
+        load_adapter(config | dict(adapter_class="pathlib:Path"))
+
+
 def test_codec_worker_failure_keeps_full_plan_and_report(tmp_path, monkeypatch):
     path = configuration(tmp_path)
     monkeypatch.setattr(codec, "run_worker", lambda *args: 1)

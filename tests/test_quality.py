@@ -1,3 +1,7 @@
+import io
+import json
+from threading import Barrier, Lock
+
 import pytest
 from helpers import args, workload
 
@@ -122,6 +126,126 @@ async def test_quality_budget_and_legacy_options_are_explicit(server, tmp_path):
     write_json(score, dict(qa_metric="legacy_em"))
     with pytest.raises(ValueError, match="Unsupported scoring"):
         quality.score(output, score)
+
+
+async def test_llama_batch_length_is_retained_and_only_failed_group_is_retried(
+    server, tmp_path, monkeypatch
+):
+    config_path = workload(tmp_path, tasks=("t2s",))
+    output = tmp_path / "result"
+    await run(
+        args(
+            config_path,
+            server[0],
+            output,
+            "--samples",
+            "llama_questions=51",
+            "--repeats",
+            "1",
+            "--warmup",
+            "0",
+            "--concurrency",
+            "16",
+        )
+    )
+    wav_count = len(server[1]["payloads"])
+    monkeypatch.setattr(quality.LocalScorers, "transcribe", lambda *args: "Paris")
+    monkeypatch.setattr(quality.LocalScorers, "utmos", lambda *args: 4.0)
+    attempts = []
+    lock = Lock()
+
+    def request_judge(request, timeout):
+        payload = json.loads(request.data)
+        assert "max_tokens" not in payload
+        assert payload["thinking"] == {"type": "disabled"}
+        prompt = payload["messages"][0]["content"]
+        items = json.loads(prompt.split("Input items:\n", 1)[1])
+        assert [item["id"] for item in items] == list(range(1, len(items) + 1))
+        assert all(item["prediction"] == "Paris" for item in items)
+        verdicts = {str(item["id"]): "correct" for item in reversed(items)}
+        with lock:
+            truncated = len(items) == 50 and items not in attempts
+            attempts.append(items)
+        return io.StringIO(
+            json.dumps(
+                dict(
+                    choices=[
+                        dict(
+                            message=dict(content=json.dumps(verdicts)),
+                            finish_reason="length" if truncated else "stop",
+                        )
+                    ]
+                )
+            )
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", request_judge)
+    config = tmp_path / "score.json"
+    write_json(
+        config,
+        dict(
+            judge=dict(
+                base_url="https://example.test/v1",
+                model="pinned-judge",
+                revision="fixed",
+                thinking={"type": "disabled"},
+                batch_size=50,
+                max_tokens=16384,
+            )
+        ),
+    )
+    scored = quality.score(output, config)
+    metrics = next(iter(scored["cells"].values()))["metrics"]
+    assert scored["status"] == "partial" and metrics["accuracy"]["scored"] == 1
+    assert metrics["accuracy"]["expected"] == metrics["utmos"]["scored"] == 51
+    assert len(list((output / "quality/judge/batch/attempts").glob("*.json"))) == 2
+    assert len(list((output / "quality/judge/batch").glob("*.json"))) == 1
+    retried = quality.score(output, config)
+    assert retried["status"] == "complete"
+    assert sorted(map(len, attempts)) == [1, 50, 50]
+    assert attempts[-1] == next(items for items in attempts[:-1] if len(items) == 50)
+    assert quality.read_quality(output) == retried
+    assert quality.score(output, config)["cells"] == retried["cells"]
+    assert len(attempts) == 3 and len(server[1]["payloads"]) == wav_count
+
+
+async def test_two_llama_cells_share_the_concurrent_judge_pool(server, tmp_path, monkeypatch):
+    path = workload(tmp_path, tasks=("t2t", "s2t"))
+    output = tmp_path / "result"
+    await run(
+        args(path, server[0], output, "--repeats", "1", "--warmup", "0", "--concurrency", "16")
+    )
+    ready = Barrier(12)
+    calls = []
+    lock = Lock()
+
+    def request_group(self, items, window, cell):
+        assert len(items) == 50
+        assert window.limit == window.concurrency == 12
+        with lock:
+            calls.append((cell, window))
+        ready.wait(timeout=10)
+        return [dict(correct=True, valid=True) for _ in items]
+
+    monkeypatch.setattr(quality.LocalScorers, "judge_batch", request_group)
+    config = tmp_path / "score.json"
+    write_json(
+        config,
+        dict(
+            judge=dict(
+                base_url="https://example.test/v1",
+                model="pinned-judge",
+                revision="fixed",
+                batch_size=50,
+                batch_concurrency=12,
+            )
+        ),
+    )
+    scored = quality.score(output, config)
+    assert scored["status"] == "complete"
+    assert scored["contract"]["judge_templates"]["llama_batch"]["concurrency"] == 12
+    assert len(calls) == 12 and len({window for _, window in calls}) == 1
+    assert all(cell["metrics"]["accuracy"]["scored"] == 300 for cell in scored["cells"].values())
 
 
 def test_codec_error_rates_are_corpus_weighted_and_failures_are_counted():

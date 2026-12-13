@@ -101,6 +101,25 @@ def test_modality_payload_and_system(tmp_path, task):
     assert ("audio" in payload) == task.endswith("s")
 
 
+@pytest.mark.parametrize(
+    ("api", "token_field"), [("chat", "max_tokens"), ("speech", "max_new_tokens")]
+)
+def test_default_generation_limit_is_sent_for_both_apis(tmp_path, api, token_field):
+    path = workload(tmp_path)
+    config = read_json(path)
+    (tmp_path / "voice.wav").write_bytes(b"voice")
+    config["service"] = dict(
+        api=api, tasks=["t2s"], streaming=False, reference_audio="voice.wav"
+    )
+    del config["sampling"]["max_tokens"]
+    write_json(path, config)
+
+    rows, _, sampling = load_workload(path, "test", False, counts={"llama_questions": 1})
+
+    assert sampling["max_tokens"] == 4096
+    assert rows["llama_questions-t2s"][0][0]["payload"][token_field] == 4096
+
+
 def test_speech_transport_is_nonstreaming_t2s_and_freezes_voice(tmp_path):
     path = workload(tmp_path)
     config = read_json(path)

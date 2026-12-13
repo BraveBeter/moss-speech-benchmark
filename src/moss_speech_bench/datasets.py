@@ -165,7 +165,7 @@ def load_workload(
     tasks = tasks if tasks is not None else service["tasks"]
     if not tasks or len(set(tasks)) != len(tasks) or not set(tasks) <= set(service["tasks"]):
         raise ValueError("Tasks must be unique and supported by the service")
-    sampling = dict(seed=42, temperature=0, max_tokens=512)
+    sampling = dict(seed=42, temperature=0, max_tokens=4096)
     sampling.update(config.get("sampling", {}))
     sampling.update(sampling_override or {})
     if set(sampling) - SAMPLING_FIELDS:

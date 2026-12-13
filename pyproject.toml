@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "moss-speech-benchmark"
 version = "0.7.0"
-description = "Standalone MOSS-Speech chat performance benchmark"
+description = "Standalone speech service QA and Codec reconstruction benchmarks"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]

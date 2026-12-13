@@ -2,23 +2,18 @@
   "device": "cpu",
   "asr_en": {
     "backend": "qwen3-asr",
-    "base_url": "http://127.0.0.1:8001",
-    "model": "Qwen/Qwen3-ASR-1.7B",
-    "concurrency": 32,
-    "path": "../../assets/qwen3-asr",
-    "revision": "REPLACE_WITH_MODEL_COMMIT"
+    "base_url": "http://127.0.0.1:9001",
+    "model": "REPLACE_WITH_ASR_MODEL_ID",
+    "path": "assets/asr-model",
+    "revision": "REPLACE_WITH_ASR_REVISION"
   },
   "utmos": {
-    "path": "../../assets/utmos.jit"
+    "path": "assets/utmos.jit"
   },
   "judge": {
-    "base_url": "https://api.deepseek.com",
-    "model": "deepseek-flash",
-    "revision": "DeepSeek-V4.1-Flash-1017",
-    "api_key_env": "DEEPSEEK_API_KEY",
-    "timeout": 120,
-    "thinking": {
-      "type": "disabled"
-    }
+    "base_url": "http://127.0.0.1:9000/v1",
+    "model": "REPLACE_WITH_JUDGE_MODEL_ID",
+    "revision": "REPLACE_WITH_JUDGE_REVISION",
+    "api_key_env": "BENCHMARK_JUDGE_API_KEY"
   }
 }

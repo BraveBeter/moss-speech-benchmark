@@ -26,6 +26,5 @@ The QA Judge templates use the MIT-licensed
 at the pinned commit. See [Judge protocol](JUDGE_PROTOCOL.md) and
 [upstream license](JUDGE_UPSTREAM_LICENSE.txt).
 
-Historical removed code and its provenance remain available in Git history;
-there are no compatibility copies in the installed package. Runtime artifacts
-belong in the workspace's `benchmark-results/<run_id>/`, outside this source tree.
+Git history records removed code and its provenance. The caller selects the
+runtime artifact directory with `--output-dir`.
